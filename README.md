@@ -46,24 +46,24 @@ FROM v_0503317_totals WHERE territory_code = '95' AND period_months = 12 ORDER B
 ## Готовые данные (релиз на GitHub)
 
 Чтобы не собирать базу самостоятельно (и не ходить на портал через прокси), скачайте
-данные из релиза [v2026.11.05](https://github.com/infoculture/roskazna-sub-execution/releases/tag/v2026.11.05)
-(срез каталога на 05.11.2026).
+данные из релиза [v2026.12.21](https://github.com/infoculture/roskazna-sub-execution/releases/tag/v2026.12.21)
+(срез каталога на 05.11.2026, база пересобрана 21.12.2026 после исправлений разбора).
 
-> **База и Parquet в релизе v2026.11.05 собраны до исправлений разбора (12.2026)** — в них
-> есть ошибки из [docs/data-quality.md](docs/data-quality.md#сверки) (дубли ключей, отчёт в
-> тыс. руб. вместо руб., пропуски «шахматок» 2013 и 2015 гг.). Исходные пакеты в релизе
-> верны: пересоберите базу (`python -m roskazna_kbs build --force`) или дождитесь нового релиза.
+> База и Parquet предыдущего релиза [v2026.11.05](https://github.com/infoculture/roskazna-sub-execution/releases/tag/v2026.11.05)
+> собраны до исправлений и содержат ошибки, описанные в [docs/data-quality.md](docs/data-quality.md#сверки)
+> (дубли ключей, отчёт в тыс. руб. вместо руб., пропуски «шахматок» 2013 и 2015 гг.); исходные
+> пакеты в обоих релизах одинаковы.
 
 | Файл | Содержание | Куда распаковать |
 |---|---|---|
 | `roskazna_kbs.duckdb.zst.part-NN` | база DuckDB со всеми таблицами и витринами (zstd, части по 1900 МиБ) | `data/db/` |
-| `export-parquet.tar` | Parquet-выгрузка всех таблиц | `data/export/` |
+| `export-parquet.tar` | Parquet-выгрузка всех таблиц (каталоги разбиения `form=…/year=…`) | `data/export/` |
 | `raw-annual-2000-2025.tar`, `raw-monthly-<годы>.tar` | исходные пакеты портала (338 ZIP) | `data/raw/zip/` |
 | `catalog.csv`, `files.csv`, `members.csv.gz` | реестры карточек, пакетов и файлов в пакетах | `data/catalog/` |
 | `SHA256SUMS.txt` | контрольные суммы | — |
 
 ```bash
-gh release download v2026.11.05 -R infoculture/roskazna-sub-execution -D release
+gh release download v2026.12.21 -R infoculture/roskazna-sub-execution -D release
 (cd release && shasum -a 256 -c SHA256SUMS.txt)
 mkdir -p data/db && cat release/roskazna_kbs.duckdb.zst.part-* | zstd -d -o data/db/roskazna_kbs.duckdb
 tar -xf release/export-parquet.tar -C data                           # → data/export/

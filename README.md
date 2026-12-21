@@ -87,6 +87,7 @@ for f in release/raw-*.tar; do tar -xf "$f" -C data; done            # → data/
 | [docs/coverage.md](docs/coverage.md) | генерируемый отчёт: объём, покрытие по годам, сверки итогов |
 | [docs/queries.md](docs/queries.md) | примеры SQL-запросов |
 | [docs/examples.ipynb](docs/examples.ipynb) | тетрадка Jupyter: запросы, сравнения, графики |
+| [docs/infographics/](docs/infographics/README.md) | инфографика: четыре постера об исполнении бюджетов регионов и скрипт, который их собирает |
 | [docs/maintenance.md](docs/maintenance.md) | обновление данных, устройство кода, новые макеты |
 
 ## Структура репозитория
@@ -99,6 +100,7 @@ data/raw/zip/           скачанные пакеты (не в git; воспр
 data/db/                части Parquet и база DuckDB (не в git; воспроизводятся командой build)
 data/export/            выгрузка таблиц БД в Parquet (не в git; команда export)
 docs/                   документация (см. выше); docs/forms/ — описание каждой формы
+docs/infographics/      инфографика (PNG) и её генератор: build.py → data.json → постеры
 scripts/coverage.py     отчёт о покрытии и сверках → docs/coverage.md
 scripts/pack_release.sh упаковка данных для релиза на GitHub
 sql/schema.sql          схема БД (DDL)

@@ -1,0 +1,3 @@
+# Скрипты bash — всегда с LF: при core.autocrlf=true в Windows они иначе получают CRLF
+# и не запускаются в Git Bash.
+*.sh text eol=lf

@@ -80,10 +80,10 @@ def unique_files(catalog: list[dict]) -> "OrderedDict[str, dict]":
 def local_name(row: dict, taken: set[str]) -> Path:
     base = unquote(PurePosixPath(row["file_path"]).name)
     rel = Path(row["publication_type"]) / str(row["filter_year"]) / base
-    if str(rel) in taken:
+    if rel.as_posix() in taken:
         stem, suffix = Path(base).stem, Path(base).suffix
         rel = rel.with_name(f"{stem}__{file_id_for(row['file_path'])[:6]}{suffix}")
-    taken.add(str(rel))
+    taken.add(rel.as_posix())
     return rel
 
 
@@ -166,7 +166,7 @@ def download_all(force: bool = False, limit: int | None = None) -> list[dict]:
     catalog = read_catalog()
     registry = read_files_registry()
     session = make_session()
-    taken: set[str] = {str((DATA_DIR / r["local_path"]).relative_to(RAW_ZIP_DIR))
+    taken: set[str] = {(DATA_DIR / r["local_path"]).relative_to(RAW_ZIP_DIR).as_posix()
                        for r in registry.values() if r.get("local_path")}
     out: list[dict] = []
     files = unique_files(catalog)
@@ -194,7 +194,8 @@ def download_all(force: bool = False, limit: int | None = None) -> list[dict]:
             "card_title": row["card_title"],
             "file_path": file_path,
             "url": row["url"],
-            "local_path": str(target.relative_to(DATA_DIR)),  # относительно data/
+            # относительно data/, всегда через «/»: реестр общий для Windows и macOS/Linux
+            "local_path": target.relative_to(DATA_DIR).as_posix(),
         }
         if target.exists() and not force and prev and prev.get("sha256"):
             record.update({k: prev.get(k, "") for k in FILE_FIELDS if k not in record})

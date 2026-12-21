@@ -23,7 +23,15 @@ if [ -n "$(ls -A "$OUT")" ]; then
 fi
 cd "$(dirname "$0")/../data"
 export COPYFILE_DISABLE=1
-T="tar --no-mac-metadata --no-xattrs --no-acls"
+# Флаги — только те, что понимает установленный tar: bsdtar (macOS) пишет без метаданных
+# Finder, GNU tar (Linux, Git Bash в Windows) не знает --no-mac-metadata. --numeric-owner —
+# чтобы в заголовки не попадало имя локального пользователя.
+T="tar"
+for opt in --no-mac-metadata --no-xattrs --no-acls --numeric-owner; do
+  if tar $opt -cf /dev/null --files-from /dev/null 2>/dev/null; then
+    T="$T $opt"
+  fi
+done
 LIMIT=$((2 * 1024 * 1024 * 1024))
 GROUP_MAX=$((1900 * 1024 * 1024))
 
@@ -72,5 +80,5 @@ for f in *; do
     exit 1
   fi
 done
-shasum -a 256 -- * | grep -v ' SHA256SUMS.txt$' > SHA256SUMS.txt
+shasum -a 256 -- * | grep -v '[ *]SHA256SUMS.txt$' > SHA256SUMS.txt  # в Git Bash имя идёт после «*»
 ls -la

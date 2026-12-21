@@ -110,6 +110,71 @@ def _header_cell(text: str) -> str:
     return re.sub(r"\s*:\s*", " / ", t).strip(" /")
 
 
+_KOPECKS_RE = re.compile(r"^-?\d+,\d\d$")
+_NUMBER_RE = re.compile(r"^-?\d+(?:,\d+)?$")
+
+
+def _rubles_with_kopecks(header: list[str], data: list[list[str]]) -> bool:
+    """Суммы с двумя знаками после запятой у большинства чисел граф-значений — рубли с копейками.
+
+    В отчётах в тыс. руб. (2000–2005 гг.) суммы целые или с одним знаком.
+    """
+    value_cols = [i for i, h_ in enumerate(header) if not (re.search(r"наименование|^код", h_, re.I) or CODE_RE.search(h_))]
+    nums = []
+    for r in data:
+        for i in value_cols:
+            c = r[i].replace(" ", "") if i < len(r) else ""
+            if _NUMBER_RE.match(c) and c.lstrip("-") not in ("0", "0,00"):
+                nums.append(c)
+    if len(nums) < 20:
+        return False
+    return sum(1 for c in nums if _KOPECKS_RE.match(c)) > 0.5 * len(nums)
+
+
+def _split_code(code: str, widths: tuple[int, ...]) -> str:
+    out, pos = [], 0
+    for w in widths:
+        out.append(code[pos:pos + w])
+        pos += w
+    return " ".join(out)
+
+
+def split_summary(lines: list[dict]) -> None:
+    """Одна таблица «Сводные показатели» месячных HTML-отчётов ф. 0503317 (02.2005–11.2006) —
+    это доходы, расходы и источники подряд. Раздел строки — по коду строки (010–030 — доходы,
+    200–450 — расходы, 500 и далее — источники), а без него (02–10.2005) — по форме кода:
+    20 знаков у доходов и источников, 4 знака (Рз/Пр) у расходов. Код классификации
+    раскладывается по сегментам так же, как в HTML-отчётах с разделами (2006–2011 гг.),
+    чтобы строки получили те же показатели.
+    """
+    state = "income"
+    for ln in lines:
+        code = ln.get("classification_code") or ""
+        lc = ln.get("line_code")
+        if lc and lc.isdigit():
+            n = int(lc)
+            state = "income" if n < 200 else "expense" if n < 500 else "sources"
+        elif len(code) == 4 and state == "income":
+            state = "expense"
+        elif len(code) == 20 and state == "expense":
+            state = "sources"
+        ln["section"] = state
+        for f in ("admin_code", "kbk_code", "rzpr_code", "csr_code", "vr_code", "kosgu_code", "account_code"):
+            ln[f] = None
+        if len(code) == 20 and code.isdigit():
+            if state == "expense":
+                # ППП | Рз/Пр | ЦСР | ВР | ЭКР
+                ln.update(admin_code=code[:3], rzpr_code=code[3:7], csr_code=code[7:14], vr_code=code[14:17],
+                          kosgu_code=code[17:], code_raw=_split_code(code, (3, 4, 7, 3, 3)))
+            else:
+                # АП | группа, подгруппа, статья … | ЭКл
+                widths = (3, 3, 5, 2, 4, 3) if state == "income" else (3, 4, 4, 2, 4, 3)
+                ln.update(admin_code=code[:3], kbk_code=code[3:17], kosgu_code=code[17:],
+                          code_raw=_split_code(code, widths))
+        elif len(code) == 4 and code.isdigit() and state == "expense":
+            ln.update(rzpr_code=code, code_raw=code)
+
+
 def parse_html_report(payload: bytes) -> ParsedReport:
     text = decode_html(payload)
     paras = [_text(line) for m in _P_RE.finditer(text) for line in re.split(r"<br\s*/?>", m.group("t"), flags=re.I)]
@@ -173,6 +238,11 @@ def parse_html_report(payload: bytes) -> ParsedReport:
                       else f"Исполнено / {h_}" for h_ in header]
         n = len(header)
         data = [r for kind, r in rows[1:] if kind == "td"]
+        if h.unit_multiplier == 1000 and _rubles_with_kopecks(header, data):
+            # «Единица измерения: тыс.руб.», а суммы — в рублях с копейками («16583417683,37»):
+            # М9/Mes71.html на 01.10.2005. Множитель не применяется.
+            h.unit_multiplier = 1
+            report.flags.add("unit_corrected_rub")
         sheet_rows: list[list[object]] = [header, [float(i) for i in range(1, n + 1)]]
         sheet_rows += [[c if c != "" else None for c in r] for r in data]
         section = "summary" if executed_only else _section(h.form_code, sec_title, k)
@@ -182,7 +252,10 @@ def parse_html_report(payload: bytes) -> ParsedReport:
                               "nrows": len(sheet_rows), "ncols": n, "tables": 1})
         report.layouts.append({"sheet_name": sheet.name, "section": section, "table_no": 0, "graph_row": 2,
                                "header_top": 1, "first_row": 3, "last_row": len(sheet_rows), "columns": layout.columns})
+        first_line = len(report.lines)
         parse_table(sheet, layout, 3, len(sheet_rows), section, report, line_seq, h.unit_multiplier)
+        if section == "summary" and h.form_code == "0503317":
+            split_summary(report.lines[first_line:])
     if not chunks:
         report.flags.add("no_sections")
     if report_activity:

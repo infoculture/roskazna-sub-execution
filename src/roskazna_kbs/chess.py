@@ -176,8 +176,17 @@ def generic_meta(path: str, wb: Workbook, default_date: str | None) -> dict | No
     """Раздел, графа и дата «шахматки» с нестандартным именем (по имени, папке и содержимому)."""
     name = path.rsplit("/", 1)[-1]
     tail = "/".join(path.split("/")[-3:])
-    section = next((code for code, rx in _SECTION_NAME_RES if rx.search(name)), None) or \
-        next((code for code, rx in _SECTION_NAME_RES if rx.search(tail)), None)
+    # 0503317-3_ROSKAZNA_3_29.xlsx — раздел и графа в имени, даты нет (01.06.2017)
+    roskazna = re.search(r"ROSKAZNA_(?P<section>[123])_(?P<graph>\d+)(?:\D|$)", name, re.I)
+    section = SECTIONS[roskazna.group("section")] if roskazna else None
+    section = section or next((code for code, rx in _SECTION_NAME_RES if rx.search(name)), None)
+    if section is None:
+        # Ближайшая папка, называющая ровно один раздел: «Доходы расходы источники по графам/источники/…»
+        for folder in reversed(path.split("/")[:-1]):
+            hits = {code for code, rx in _SECTION_NAME_RES if rx.search(folder)}
+            if len(hits) == 1:
+                section = hits.pop()
+                break
     sheet = next((s for s in wb.sheets if not s.hidden and s.name != "XDO_METADATA" and _header_row(s)), None)
     if sheet is None:
         return None
@@ -186,8 +195,10 @@ def generic_meta(path: str, wb: Workbook, default_date: str | None) -> dict | No
         m = IND_RE.match(hdr[1]) or ERA_IND_RE.match(hdr[1])
         line = split_indicator(m.group("code"))["line_code"] if m else None
         section = _LINE_SECTIONS.get(line or "", "sources" if line and line[0] in "5678" else None)
-    graph = None
+    graph = int(roskazna.group("graph")) if roskazna else None
     for rx in _GRAPH_NAME_RES:
+        if graph is not None:
+            break
         if (m := rx.search(name)):
             graph = graph_code(m.group(1))
             break
@@ -249,10 +260,76 @@ def split_indicator(code: str) -> dict:
     return out
 
 
+_UNDEFINED_RE = re.compile(r"^\s*не\s+определен", re.I)
+
+
+def content_section(indicators: list[dict]) -> str | None:
+    """Раздел «шахматки» по кодам строк её показателей: 010 — доходы, 200/450 — расходы,
+    500–899 — источники. None — если кодов строк нет или раздел не преобладает."""
+    counts: dict[str, int] = {}
+    for ind in indicators:
+        lc = ind.get("line_code") or ""
+        sec = _LINE_SECTIONS.get(lc) or ("sources" if len(lc) == 3 and lc[0] in "5678" else None)
+        if sec:
+            counts[sec] = counts.get(sec, 0) + 1
+    if not counts:
+        return None
+    sec, n = max(counts.items(), key=lambda kv: kv[1])
+    return sec if n > 0.5 * sum(counts.values()) else None
+
+
+def _assign_codes(found: list[tuple[int, dict]], assigned: dict[tuple[str, str], str],
+                  used: dict[str, set[str]]) -> dict[int, dict]:
+    """Уникальные коды показателей колонок книги.
+
+    В части книг 2012–2016 гг. один код стоит над двумя колонками: показатель и его
+    «из них» / «Не определено» (ЦСР в коде не печатается). Колонка «Не определено»
+    получает суффикс «#нд», прочие повторы — «#2», «#3» …; первая именованная колонка
+    сохраняет код. Та же пара (код, наименование) на другом листе книги — та же колонка.
+    """
+    out: dict[int, dict] = {}
+    order = sorted(found, key=lambda x: (bool(_UNDEFINED_RE.match(x[1]["name"] or "")), x[0]))
+    for j, ind in order:
+        base, name = ind["indicator_code"], ind["name"] or ""
+        key = (base, name)
+        if key not in assigned:
+            names = used.setdefault(base, set())
+            if not names:
+                code = base
+            elif _UNDEFINED_RE.match(name):
+                code = f"{base}#нд" if f"{base}#нд" not in names else f"{base}#нд{len(names) + 1}"
+            else:
+                code = f"{base}#{len(names) + 1}"
+            names.add(code)
+            assigned[key] = code
+        out[j] = {**ind, "indicator_code": assigned[key]}
+    return out
+
+
+def _column_levels(nxt: list[object], cols: list[int]) -> dict[int, tuple[str, str]]:
+    """Уровень бюджета и показатель каждой колонки по строке под показателями
+    («Исполнено: бюджеты городских округов» …), если у колонок листа они различаются
+    (книги «гр.3» 2006–2007 гг.: городские округа, районы, поселения на одном листе)."""
+    out: dict[int, tuple[str, str]] = {}
+    for j in cols:
+        lab = as_text(nxt[j - 1]) if j <= len(nxt) and isinstance(nxt[j - 1], str) else None
+        if lab and classify_level(lab) != "none":
+            out[j] = (classify_level(lab), classify_measure(lab) or "executed")
+    return out if len(set(out.values())) > 1 else {}
+
+
 def parse_chess(wb: Workbook, meta: dict, keep_subjects: bool = False) -> tuple[list[dict], list[dict]]:
-    """Возвращает (indicators, values)."""
+    """Возвращает (indicators, values).
+
+    Раздел книги проверяется по кодам строк показателей: в пакете на 01.08.2016 книги расходов
+    и источников в папках перепутаны именами (``Расходы/…_3_17_…``). Если содержимое
+    однозначно указывает на другой раздел, ``meta["section"]`` исправляется.
+    """
     indicators: dict[str, dict] = {}
     values: list[dict] = []
+    assigned: dict[tuple[str, str], str] = {}
+    used: dict[str, set[str]] = {}
+    seen: set[tuple[str, str, str]] = set()
     for sheet in wb.sheets:
         if sheet.nrows < 10 or sheet.hidden or sheet.name == "XDO_METADATA":
             continue
@@ -268,7 +345,7 @@ def parse_chess(wb: Workbook, meta: dict, keep_subjects: bool = False) -> tuple[
         level_label = next((lab for lab in labels if lab and classify_level(lab) != "none"), labels[0])
         level = classify_level(level_label)
         measure = classify_measure(level_label) or "executed"
-        cols: dict[int, str] = {}
+        found: list[tuple[int, dict]] = []
         for j, v in enumerate(hdr[1:], start=2):
             if not isinstance(v, str):
                 continue
@@ -277,9 +354,12 @@ def parse_chess(wb: Workbook, meta: dict, keep_subjects: bool = False) -> tuple[
                 continue
             ind = split_indicator(m.group("code"))
             ind["name"] = as_text(m.group("name") or "")
-            ind["section"] = meta["section"]
+            found.append((j, ind))
+        col_inds = _assign_codes(found, assigned, used)
+        for ind in col_inds.values():
             indicators.setdefault(ind["indicator_code"], ind)
-            cols[j] = ind["indicator_code"]
+        cols: dict[int, str] = {j: ind["indicator_code"] for j, ind in sorted(col_inds.items())}
+        col_levels = _column_levels(nxt, list(cols))
         okrug_code = None
         okrug_name = None
         for i in range(hdr_row + 1, sheet.nrows + 1):
@@ -303,24 +383,47 @@ def parse_chess(wb: Workbook, meta: dict, keep_subjects: bool = False) -> tuple[
                 kind = "subject"
                 if not keep_subjects:
                     continue
+            terr_code = code if kind != "country" else "00"
             for j, ind_code in cols.items():
                 v = row[j - 1] if j <= len(row) else None
                 d = as_decimal(v)
                 if d is None:
                     continue
+                col_level, col_measure = col_levels.get(j, (level, measure))
+                key = (terr_code, ind_code, col_level, col_measure)
+                if key in seen:
+                    continue  # та же колонка повторена на другом листе книги
+                seen.add(key)
                 values.append({
                     "report_date": meta["report_date"],
-                    "section": meta["section"],
                     "graph": meta["graph"],
-                    "measure": measure,
-                    "budget_level": level,
+                    "measure": col_measure,
+                    "budget_level": col_level,
                     "territory_kind": kind,
-                    "territory_code": code if kind != "country" else "00",
+                    "territory_code": terr_code,
                     "territory_name": name,
                     "okrug_code": okrug_code if kind == "subject" else None,
                     "indicator_code": ind_code,
                     "value": d.quantize(Decimal("0.01")),
                 })
+    # Повтор кода с другим наименованием, но с теми же значениями во всех строках — один и тот же
+    # итог, напечатанный дважды («Источники финансирования — всего» в начале листа и «Итого
+    # источников финансирования» в конце, 2008 г.): колонка-повтор не загружается.
+    by_code: dict[str, dict[tuple, Decimal]] = {}
+    for v in values:
+        by_code.setdefault(v["indicator_code"], {})[(v["territory_code"], v["budget_level"], v["measure"])] = v["value"]
+    same = {code for code in by_code if "#" in code and not code.split("#", 1)[1].startswith("нд")
+            and by_code[code] == by_code.get(code.split("#", 1)[0])}
+    if same:
+        values = [v for v in values if v["indicator_code"] not in same]
+        for code in same:
+            indicators.pop(code, None)
+    section = content_section(list(indicators.values())) or meta["section"]
+    meta["section"] = section
+    for ind in indicators.values():
+        ind["section"] = section
+    for v in values:
+        v["section"] = section
     return list(indicators.values()), values
 
 

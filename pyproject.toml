@@ -11,7 +11,7 @@ dependencies = [
     "xlrd>=2.0",
     "duckdb>=1.1",
     "pyarrow>=15",
-    "rarfile>=4.1",   # RAR-архивы в пакетах до 2012 г.; нужен системный unrar или bsdtar
+    "rarfile>=4.1",   # RAR-архивы в пакетах до 2013 г.; нужен системный unrar, 7-Zip или bsdtar (см. docs/maintenance.md)
 ]
 
 [project.optional-dependencies]

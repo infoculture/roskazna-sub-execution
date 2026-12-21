@@ -10,7 +10,7 @@
 2. **load** — DuckDB создаёт таблицы из ``sql/schema.sql``, заливает справочники
    и все части, затем выполняет ``sql/views.sql``.
 3. **export** — выгрузка таблиц в Parquet (``data/export/``), факты — с
-   разбиением по форме и году.
+   разбиением по форме и году (каталоги ``form=…/year=…``).
 
 Суррогатные ключи:
 
@@ -202,7 +202,9 @@ def parse_package(file_row: dict, out_root: str) -> dict:
     covered: set[tuple[str | None, str | None]] = set()
     pkg_date = _name_date(file_row.get("local_path", ""))
     html_members: list[str] = []
-    for m, payload in iter_members(file_row):
+    chess_books: list[dict] = []
+    archive_errors: list[str] = []
+    for m, payload in iter_members(file_row, archive_errors):
         kind = content_kind(m)
         if kind in ("form", "chess"):
             if m.sha256 in seen_sha:
@@ -215,20 +217,23 @@ def parse_package(file_row: dict, out_root: str) -> dict:
             if kind == "form":
                 wb = open_workbook(payload, m.detected_format, name=m.member_path)
                 terr = territory_from_member_name(m.member_name)
-                if terr is None and chess_mod.looks_like_chess(wb):
-                    meta = chess_mod.generic_meta(m.member_path, wb, pkg_date.isoformat() if pkg_date else None)
-                    if meta is not None:
-                        _emit_chess(buf, package_no, m, wb, meta)
-                        buf.rows["member"][-1]["content_kind"] = "chess"
-                        continue
+                if terr is None and _collect_generic_chess(chess_books, m, wb, pkg_date):
+                    buf.rows["member"][-1]["content_kind"] = "chess"
+                    continue
                 r = parse_workbook(wb)
                 if r.header.form_code is None and not r.lines:
-                    buf.rows["member"][-1]["content_kind"] = "unparsed"  # не форма и не «шахматка»
+                    # «14_0503317-3_ROSKAZNA.xls» (2013 г.): номер графы в начале имени читается как код
+                    # территории — книга оказывается «шахматкой»
+                    kind_ = "chess" if _collect_generic_chess(chess_books, m, wb, pkg_date) else "unparsed"
+                    buf.rows["member"][-1]["content_kind"] = kind_
                     continue
-                _emit_report(buf, file_row, package_no, seq, m, r, terr, _name_date(m.member_name), pkg_date)
+                terr = _emit_report(buf, file_row, package_no, seq, m, r, terr, _name_date(m.member_name), pkg_date)
                 covered.add((r.header.form_code, terr))
             elif kind == "chess":
-                _parse_chess(buf, package_no, m, payload, pkg_date)
+                meta = chess_mod.parse_member_name(m.member_path, pkg_date.isoformat() if pkg_date else None)
+                if meta is not None:
+                    wb = open_workbook(payload, m.detected_format, name=m.member_path)
+                    chess_books.append(_chess_book(m, wb, meta))
             elif kind == "territory_list":
                 for code, name in parse_terrlist(payload):
                     buf.rows["territory_seen"].append({"package_no": package_no, "report_date": pkg_date, "source": "terrlist",
@@ -237,6 +242,10 @@ def parse_package(file_row: dict, out_root: str) -> dict:
         except Exception as exc:  # noqa: BLE001 — одна битая книга не должна останавливать сборку
             errors.append(f"{m.member_path}: {type(exc).__name__}: {exc}")
             log.exception("failed %s", m.member_path)
+    if archive_errors:
+        # Вложенный архив не прочитан (обычно — нет unrar для RAR): пакет неполон, части не пишутся.
+        raise RuntimeError("не прочитаны вложенные архивы: " + "; ".join(archive_errors))
+    _emit_chess_books(buf, package_no, chess_books)
     if html_members:
         wanted = set(html_members)
         kinds = {}
@@ -284,7 +293,8 @@ def _member_row(buf: _Buf, package_no: int, m, kind: str) -> None:
 
 
 def _emit_report(buf: _Buf, file_row: dict, package_no: int, seq: list[int], m, r, terr: str | None,
-                 name_date: date | None, pkg_date: date | None = None) -> None:
+                 name_date: date | None, pkg_date: date | None = None) -> str | None:
+    """Записывает отчёт; возвращает код территории (свод 95 может определиться по шапке)."""
     seq[0] += 1
     report_id = package_no * 10000 + seq[0]
     h = r.header
@@ -344,33 +354,62 @@ def _emit_report(buf: _Buf, file_row: dict, package_no: int, seq: list[int], m, 
                        "table_no": L["table_no"], "graph_row": L["graph_row"], "col": c.col, "graph": c.graph,
                        "block": c.block, "role": c.role, "code_part": c.code_part, "header": c.header,
                        "measure": meas, "budget_level": lev, "activity": act})
+    return terr
 
 
-def _parse_chess(buf: _Buf, package_no: int, m, payload: bytes, pkg_date: date | None = None) -> None:
-    meta = chess_mod.parse_member_name(m.member_path, pkg_date.isoformat() if pkg_date else None)
+def _chess_book(m, wb, meta: dict) -> dict:
+    """Разобранная «шахматка»; в БД попадает после выбора одной книги на срез, раздел и графу."""
+    inds, vals = chess_mod.parse_chess(wb, meta)  # раздел в meta уточняется по содержимому
+    okrugs = chess_mod.okrug_membership(wb) if meta["section"] == "income" and meta["graph"] == 18 else []
+    return {"member": m, "meta": meta, "indicators": inds, "values": vals, "okrugs": okrugs}
+
+
+def _collect_generic_chess(books: list[dict], m, wb, pkg_date: date | None) -> bool:
+    """«Шахматка» с нестандартным именем: распознаётся по содержимому."""
+    if not chess_mod.looks_like_chess(wb):
+        return False
+    meta = chess_mod.generic_meta(m.member_path, wb, pkg_date.isoformat() if pkg_date else None)
     if meta is None:
-        return
-    wb = open_workbook(payload, m.detected_format, name=m.member_path)
-    _emit_chess(buf, package_no, m, wb, meta)
+        return False
+    books.append(_chess_book(m, wb, meta))
+    return True
 
 
-def _emit_chess(buf: _Buf, package_no: int, m, wb, meta: dict) -> None:
-    inds, vals = chess_mod.parse_chess(wb, meta)
-    for ind in inds:
+def _emit_chess_books(buf: _Buf, package_no: int, books: list[dict]) -> None:
+    """Одна книга на (срез, раздел, графа): в пакете на 01.08.2016 каждая книга лежит дважды —
+    во вложенном архиве и в папках (с другими SHA-256 и частью отличающихся ячеек). Берётся
+    самая полная книга (больше значений), при равенстве — первая в пакете; остальные
+    помечаются ``duplicate``."""
+    best: dict[tuple, dict] = {}
+    for b in books:
+        key = (b["meta"]["report_date"], b["meta"]["section"], b["meta"]["graph"])
+        if key not in best or len(b["values"]) > len(best[key]["values"]):
+            best[key] = b
+    keep = {id(b) for b in best.values()}
+    dup_ids = {b["member"].member_id for b in books if id(b) not in keep}
+    for row in buf.rows["member"]:
+        if row["member_id"] in dup_ids:
+            row["content_kind"] = "duplicate"
+    for b in books:
+        if id(b) in keep:
+            _emit_chess(buf, package_no, b)
+
+
+def _emit_chess(buf: _Buf, package_no: int, book: dict) -> None:
+    m, meta = book["member"], book["meta"]
+    for ind in book["indicators"]:
         buf.rows["chess_indicator"].append({"package_no": package_no, "section": ind["section"],
                                             "indicator_code": ind["indicator_code"], "line_code": ind["line_code"],
                                             "admin_code": ind["admin_code"],
                                             "classification_code": ind["classification_code"], "name": ind["name"]})
     rd = date.fromisoformat(meta["report_date"])
-    for v in vals:
+    for v in book["values"]:
         buf.rows["chess_value"].append({"package_no": package_no, "member_id": m.member_id, "report_date": rd,
                                         **{k: v[k] for k in ("section", "graph", "measure", "budget_level",
                                                              "territory_kind", "territory_code", "territory_name",
                                                              "indicator_code", "value")}})
-    if meta["section"] == "income" and meta["graph"] == 18:
-        for r in chess_mod.okrug_membership(wb):
-            buf.rows["territory_seen"].append({"package_no": package_no, "report_date": rd, "source": "chess",
-                                               **r})
+    for r in book["okrugs"]:
+        buf.rows["territory_seen"].append({"package_no": package_no, "report_date": rd, "source": "chess", **r})
 
 
 def parse_all(years: set[int] | None = None, limit: int | None = None, workers: int | None = None,
@@ -396,7 +435,14 @@ def parse_all(years: set[int] | None = None, limit: int | None = None, workers: 
         todo.append(f)
     log.info("parse: %s packages to parse (%s up to date)", len(todo), len(files) - len(todo))
     results = []
+    failed: list[str] = []
     workers = workers or max(1, min(8, (os.cpu_count() or 2) - 2))
+    for f in todo:
+        # Старые части пакета удаляются до разбора: если разбор упадёт, в БД не попадёт
+        # прежняя версия пакета под видом актуальной.
+        out_dir = PARTS_DIR / f"{int(f['package_no']):04d}"
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
     with ProcessPoolExecutor(max_workers=workers) as pool:
         futs = {pool.submit(parse_package, f, str(PARTS_DIR)): f for f in todo}
         for i, fut in enumerate(as_completed(futs), 1):
@@ -405,12 +451,44 @@ def parse_all(years: set[int] | None = None, limit: int | None = None, workers: 
                 res = fut.result()
             except Exception as exc:  # noqa: BLE001
                 log.error("package %s failed: %s", f["local_path"], exc)
+                failed.append(f"{f['local_path']}: {type(exc).__name__}: {exc}")
                 continue
             results.append(res)
             log.info("[%s/%s] %s: %s values, %s chess, %ss%s", i, len(todo), f["local_path"],
                      res["counts"].get("value"), res["counts"].get("chess_value"), res["seconds"],
                      f", {len(res['errors'])} errors" if res["errors"] else "")
+    if failed:
+        raise RuntimeError(f"не разобрано пакетов: {len(failed)}; база не пересобрана:\n" + "\n".join(failed))
     return results
+
+
+def current_parts(files: list[dict] | None = None) -> list[Path]:
+    """Каталоги частей, которые грузятся в БД: пакеты из ``files.csv`` с ``_SUCCESS``
+    того же SHA-256. Части пакетов, которых нет в реестре, не грузятся; пакет, изменившийся
+    после разбора, — ошибка (иначе в БД попала бы его прежняя версия). Пакеты без частей
+    (сборка с ``--limit``/``--years`` на чистом каталоге) пропускаются с предупреждением."""
+    files = read_files() if files is None else files
+    out, stale, missing = [], [], []
+    for f in files:
+        d = PARTS_DIR / f"{int(f['package_no']):04d}"
+        if not (d / "_SUCCESS").exists():
+            missing.append(f["local_path"])
+            continue
+        try:
+            ok = json.loads((d / "_SUCCESS").read_text())["sha256"] == f["sha256"]
+        except (OSError, ValueError, KeyError):
+            ok = False
+        if ok:
+            out.append(d)
+        else:
+            stale.append(f["local_path"])
+    if stale:
+        raise RuntimeError(f"части {len(stale)} пакетов устарели (пакет изменился), запустите build: " + ", ".join(stale[:5]))
+    if missing:
+        log.warning("пакетов без частей (не разобраны): %s — в БД их не будет", len(missing))
+    if not out:
+        raise RuntimeError("нет разобранных пакетов — запустите build")
+    return out
 
 
 # --- загрузка в DuckDB ----------------------------------------------------------
@@ -430,10 +508,11 @@ def load_database(db_path: Path = DB_PATH) -> None:
     _exec_sql_file(con, SQL_DIR / "schema.sql")
     _load_dims(con)
     _load_provenance(con)
-    parts = str(PARTS_DIR / "*" / "{}.parquet")
+    dirs = current_parts()
     for table in ("member", "report", "line", "value", "layout_column", "chess_indicator", "chess_value", "territory_seen"):
         t0 = time.time()
-        src = f"read_parquet('{parts.format(table)}', union_by_name = true)"
+        paths = ", ".join("'" + (d / f"{table}.parquet").as_posix() + "'" for d in dirs)
+        src = f"read_parquet([{paths}], union_by_name = true)"
         if table == "member":
             con.execute(f"INSERT INTO archive_member SELECT * EXCLUDE (content_kind), content_kind FROM {src}")
         elif table == "chess_indicator":
@@ -546,9 +625,12 @@ def export_parquet(db_path: Path = DB_PATH, out_dir: Path = EXPORT_DIR) -> None:
         target = out_dir / t
         if target.exists():
             shutil.rmtree(target)
-        con.execute(f"""COPY (SELECT x.*, r.form_code, year(r.report_date) AS report_year
+        # form_code и report_year пишутся в сами файлы; каталоги разбиения названы иначе (form=, year=):
+        # иначе pyarrow/pandas выводят тип ключа из имени каталога и читают «0503317» как число 503317.
+        con.execute(f"""COPY (SELECT x.*, r.form_code, year(r.report_date)::SMALLINT AS report_year,
+                                     r.form_code AS form, year(r.report_date) AS year
                               FROM {t} x JOIN report r USING (report_id))
-                        TO '{target}' (FORMAT parquet, COMPRESSION zstd, PARTITION_BY (form_code, report_year))""")
+                        TO '{target}' (FORMAT parquet, COMPRESSION zstd, PARTITION_BY (form, year))""")
     target = out_dir / "chess_value"
     if target.exists():
         shutil.rmtree(target)

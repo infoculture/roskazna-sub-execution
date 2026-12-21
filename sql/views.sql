@@ -98,11 +98,13 @@ GROUP BY ALL;
 -- Итоговые строки находятся по коду, а не по названию (названия менялись):
 --   доходы   — группа 850 (до 2011 г.) или строка с «х» в коде «Доходы бюджета — всего/итого»;
 --   расходы  — Рз/Пр 9600 (до 2011 г.) или строка с «х» «Расходы бюджета — всего/итого»;
---   результат — Рз/Пр 7900 (до 2011 г.) или строка 450.
+--   результат — строка 450 (в месячных HTML 02–10.2005 г. кода строки нет — Рз/Пр 7900).
 -- «Итого внутренних оборотов» (870 / 9700) в итоги не входит. Только ф. 0503317 (с 2005 г.).
+-- budget_level — графа итогов: cons_subject_tgvf, а в месячных отчётах 02.2005–12.2005, где графы
+-- с ТГВФ нет, — cons_subject (консолидированный бюджет субъекта без ТГВФ).
 CREATE OR REPLACE VIEW v_0503317_totals AS
 WITH t AS (
-    SELECT l.report_id, v.measure, v.value,
+    SELECT l.report_id, v.measure, v.budget_level, v.value,
            CASE
                WHEN l.section = 'income' AND (l.kbk_code LIKE '850%'
                     OR (l.is_total_marker AND l.name ILIKE 'доходы%' AND coalesce(l.kbk_code, '') NOT LIKE '870%'))
@@ -110,17 +112,22 @@ WITH t AS (
                WHEN l.section = 'expense' AND (l.rzpr_code = '9600'
                     OR (l.is_total_marker AND l.name ILIKE 'расходы%' AND l.rzpr_code IS NULL))
                    THEN 'expense'
-               WHEN l.section = 'expense' AND (l.rzpr_code = '7900' OR l.line_code = '450')
+               WHEN l.section = 'expense' AND (l.line_code = '450' OR (l.line_code IS NULL AND l.rzpr_code = '7900'))
                    THEN 'result'
            END AS kind
     FROM v_line l
     JOIN value v USING (line_id)
     WHERE l.form_code = '0503317' AND l.section IN ('income', 'expense')
-      AND v.budget_level = 'cons_subject_tgvf'
+      AND v.budget_level IN ('cons_subject_tgvf', 'cons_subject')
       AND (l.is_total_marker OR l.kbk_code LIKE '850%' OR l.rzpr_code IN ('9600', '7900') OR l.line_code = '450')
+),
+lvl AS (
+    SELECT report_id,
+           CASE WHEN bool_or(budget_level = 'cons_subject_tgvf') THEN 'cons_subject_tgvf' ELSE 'cons_subject' END AS budget_level
+    FROM t WHERE kind IS NOT NULL GROUP BY report_id
 )
 SELECT r.report_id, r.report_date, r.period_year, r.period_months, r.publication_type,
-       r.territory_code, r.territory_name, r.okrug_code,
+       r.territory_code, r.territory_name, r.okrug_code, lvl.budget_level,
        max(t.value) FILTER (WHERE kind = 'income'  AND measure = 'approved') AS income_approved,
        max(t.value) FILTER (WHERE kind = 'income'  AND measure = 'executed') AS income_executed,
        max(t.value) FILTER (WHERE kind = 'expense' AND measure = 'approved') AS expense_approved,
@@ -128,7 +135,8 @@ SELECT r.report_id, r.report_date, r.period_year, r.period_months, r.publication
        max(t.value) FILTER (WHERE kind = 'result'  AND measure = 'approved') AS result_approved,
        max(t.value) FILTER (WHERE kind = 'result'  AND measure = 'executed') AS result_executed
 FROM v_report r
-JOIN t USING (report_id)
+JOIN lvl USING (report_id)
+JOIN t ON t.report_id = r.report_id AND t.budget_level = lvl.budget_level
 WHERE r.form_code = '0503317' AND r.is_preferred AND coalesce(r.activity, '') <> 'income_generating'
   AND t.kind IS NOT NULL
 GROUP BY ALL;

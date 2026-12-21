@@ -5,7 +5,7 @@
 Таблицы: объём БД; разбор файлов; отчёты по формам, годам и формату источника;
 единицы; ряды по датам (число территорий в ф. 0503317); уровни бюджета по годам;
 «шахматки»; сверки (свод против суммы субъектов, «шахматка» против свода, месячный
-против годового отчёта на 1 января); признаки качества; нераспознанные графы.
+против годового отчёта на 1 января); уникальность ключей; признаки качества; нераспознанные графы.
 """
 
 from __future__ import annotations
@@ -146,11 +146,14 @@ def main() -> None:
         "### «Шахматки» против свода",
         "",
         "Итог доходов РФ из «шахматки» (`v_chess`, РФ, `cons_subject_tgvf`, строка 010, КБК 850…) против "
-        "свода 95, а где свода нет — против суммы субъектов. Только срезы, где итог найден в «шахматке».",
+        "свода 95, а где свода нет — против суммы субъектов. Только срезы, где итог найден в «шахматке». "
+        "Берётся сумма строк итога: если на срезе несколько строк итога, сверка их не скроет; "
+        "`строк итога > 1` — таких срезов (ожидаются только четыре среза 2014 г., где итог доходов "
+        "напечатан в двух колонках, см. data-quality.md, проблема № 2).",
         "",
         md_table(con, """
             WITH c AS (
-              SELECT report_date, max(value) AS v FROM v_chess
+              SELECT report_date, sum(value) AS v, count(*) AS n FROM v_chess
               WHERE is_preferred AND section = 'income' AND territory_code = '00' AND budget_level = 'cons_subject_tgvf'
                 AND line_code = '010' AND classification_code = '85000000000000000' GROUP BY 1),
             s AS (
@@ -159,6 +162,7 @@ def main() -> None:
               FROM v_0503317_totals GROUP BY 1)
             SELECT year(c.report_date) AS "год", count(*) AS "срезов", count(s.svod) AS "со сводом",
                    count(*) FILTER (WHERE abs(c.v - coalesce(s.svod, s.sub)) <= 1) AS "совпало",
+                   count(*) FILTER (WHERE c.n > 1) AS "строк итога > 1",
                    round(max(abs(c.v - coalesce(s.svod, s.sub)) / c.v) * 100, 4) AS "макс. расх., %"
             FROM c LEFT JOIN s USING (report_date) GROUP BY 1 ORDER BY 1"""),
         "",
@@ -166,7 +170,7 @@ def main() -> None:
         "",
         md_table(con, """
             WITH c AS (
-              SELECT report_date, max(value) AS v, count(*) AS n FROM v_chess
+              SELECT report_date, sum(value) AS v, count(*) AS n FROM v_chess
               WHERE is_preferred AND section = 'income' AND territory_code = '00' AND budget_level = 'cons_subject_tgvf'
                 AND line_code = '010' AND classification_code = '85000000000000000' GROUP BY 1),
             s AS (
@@ -204,6 +208,31 @@ def main() -> None:
                    round(max(exp) FILTER (WHERE publication_type = 'monthly') / 1e9, 3) AS "расходы мес.",
                    round(max(exp) FILTER (WHERE publication_type = 'annual') / 1e9, 3) AS "расходы год."
             FROM r JOIN t USING (report_id) GROUP BY 1 ORDER BY 1"""),
+        "",
+        "## Уникальность ключей",
+        "",
+        "Значение формы однозначно определяется строкой отчёта, показателем, уровнем бюджета и видом "
+        "деятельности; значение «шахматки» — срезом, разделом, графой, уровнем, территорией и показателем. "
+        "Дубли ключа задваивают суммы. Ожидается 0, кроме граф без уровня бюджета (`none`: справка "
+        "ф. 0503320 за 2005 г., где графы различаются только номером).",
+        "",
+        md_table(con, """
+            SELECT 'value' AS "таблица", count(*) AS "ключей с дублями", count(DISTINCT report_id) AS "отчётов"
+            FROM (SELECT report_id, line_id, measure, budget_level, activity FROM value
+                  WHERE budget_level <> 'none' GROUP BY ALL HAVING count(*) > 1)
+            UNION ALL
+            SELECT 'chess_value (is_preferred)', count(*), count(DISTINCT report_date)
+            FROM (SELECT report_date, section, graph, budget_level, territory_code, territory_name, indicator_code
+                  FROM v_chess WHERE is_preferred GROUP BY ALL HAVING count(*) > 1)"""),
+        "",
+        "Дубли по формам и годам (если есть):",
+        "",
+        md_table(con, """
+            SELECT r.form_code AS "форма", year(r.report_date) AS "год", k.measure, k.budget_level,
+                   count(*) AS "ключей", count(DISTINCT k.report_id) AS "отчётов"
+            FROM (SELECT report_id, line_id, measure, budget_level, activity FROM value
+                  WHERE budget_level <> 'none' GROUP BY ALL HAVING count(*) > 1) k
+            JOIN report r USING (report_id) GROUP BY ALL ORDER BY 1, 2, 5 DESC LIMIT 30"""),
         "",
         "## Признаки качества разбора",
         "",

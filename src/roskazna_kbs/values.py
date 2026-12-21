@@ -10,6 +10,10 @@ TOTAL_MARKERS = {"x", "х", "-", "—", "–", "***", "xxx", "ххх"}
 
 _SPACES = re.compile(r"[\s  ]+")
 _NUM_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?$")
+# Пробелы внутри числа допустимы только как разделители тысяч: «37 283 772 222 778,74».
+# «220 94 37» — номер телефона из строки подписи «Исполнитель», а не сумма.
+_GROUPED_RE = re.compile(r"^[+\-\u2212]?\d{1,3}(?:[\s\u00a0\u202f]+\d{3})+(?:[.,]\d+)?$")
+_INNER_SPACE_RE = re.compile(r"\d[\s\u00a0\u202f]+\d")
 
 
 def as_text(value: object) -> str | None:
@@ -72,13 +76,20 @@ def as_decimal(value: object) -> Decimal | None:
         if value != value:  # NaN
             return None
         return Decimal(repr(value))
-    text = _SPACES.sub("", str(value)).replace("−", "-")
+    stripped = str(value).strip()
+    if _INNER_SPACE_RE.search(stripped) and not _GROUPED_RE.match(stripped):
+        return None
+    text = _SPACES.sub("", stripped).replace("−", "-")
     if not text or text.casefold() in TOTAL_MARKERS:
         return None
-    if text.count(",") == 1 and "." not in text:
+    if "," in text and "." in text:
+        # Десятичный разделитель — последний из двух: «1.234,56» и «1,234.56».
+        if text.rfind(",") > text.rfind("."):
+            text = text.replace(".", "").replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    elif text.count(",") == 1:
         text = text.replace(",", ".")
-    elif text.count(",") >= 1 and text.count(".") == 1:
-        text = text.replace(",", "")
     if not _NUM_RE.match(text):
         return None
     try:

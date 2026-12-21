@@ -23,7 +23,13 @@ import csv
 import hashlib
 import io
 import logging
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
 import zipfile
+import zlib
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path, PurePosixPath
@@ -113,28 +119,126 @@ def sniff_format(data: bytes, name: str) -> str:
     return ext.lstrip(".") or "unknown"
 
 
+def _extract_commands() -> list[list[str]]:
+    """Команды распаковки RAR целиком в каталог (``{src}``, ``{dst}`` подставляются).
+
+    unrar и 7-Zip понимают все варианты RAR; bsdtar (libarchive; в Windows — ``tar.exe``,
+    в macOS — ``tar``) не поддерживает фильтры RAR3 (часть «шахматок» 2013 г.)."""
+    import rarfile
+
+    def found(*names: str) -> str | None:
+        return next((p for n in names if n and (p := shutil.which(n))), None)
+
+    cmds = []
+    if (unrar := found(rarfile.UNRAR_TOOL, "unrar")):
+        cmds.append([unrar, "x", "-y", "-idq", "{src}", "{dst}" + os.sep])
+    program_files = [os.environ.get(k) for k in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)")]
+    sevenzip = found(rarfile.SEVENZIP_TOOL, "7z", "7zz",
+                     *[str(Path(pf) / "7-Zip" / "7z.exe") for pf in program_files if pf])
+    if sevenzip:
+        cmds.append([sevenzip, "x", "-y", "-bd", "-o{dst}", "{src}"])
+    system_tar = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tar.exe"
+    for name in (rarfile.BSDTAR_TOOL, "bsdtar", "tar", str(system_tar)):
+        path = shutil.which(name)
+        if not path:
+            continue
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if "bsdtar" in out or "libarchive" in out:
+            cmds.append([path, "-x", "-f", "{src}", "-C", "{dst}"])
+            break
+    return cmds
+
+
+def _rar_members(data: bytes) -> list[tuple[int, str, bytes, str]]:
+    """Члены RAR-архива: (индекс, имя, содержимое, дата).
+
+    Оглавление читает ``rarfile``, содержимое — внешний ``unrar``/``7z``/``bsdtar``. Если чтение
+    через ``rarfile`` не удалось (в Windows ``tar.exe`` не находит члены по имени: имена в RAR
+    записаны в CP866), архив целиком распаковывается во временный каталог первым инструментом,
+    который справится, и члены читаются по именам из оглавления. Индексы членов от способа
+    чтения не зависят.
+    """
+    import rarfile
+
+    with rarfile.RarFile(io.BytesIO(data)) as archive:
+        infos = [(idx, info) for idx, info in enumerate(archive.infolist()) if not info.is_dir()]
+        dates = {idx: ("%04d-%02d-%02dT%02d:%02d:%02d" % info.date_time if info.date_time else "") for idx, info in infos}
+        try:
+            return [(idx, info.filename, archive.read(info), dates[idx]) for idx, info in infos]
+        except (rarfile.Error, OSError) as exc:
+            first_error = exc
+    errors = [f"rarfile: {first_error}"]
+    for cmd in _extract_commands():
+        with tempfile.TemporaryDirectory(prefix="roskazna-rar-") as tmp:
+            src = Path(tmp) / "archive.rar"
+            src.write_bytes(data)
+            out = Path(tmp) / "x"
+            out.mkdir()
+            args = [a.replace("{src}", str(src)).replace("{dst}", str(out)) for a in cmd]
+            res = subprocess.run(args, capture_output=True, timeout=600)
+            if res.returncode != 0:
+                errors.append(f"{Path(cmd[0]).name}: код {res.returncode}")
+                continue
+            members = []
+            for idx, info in infos:
+                path = out / Path(*PurePosixPath(info.filename.replace("\\", "/")).parts)
+                if not path.is_file():
+                    break
+                members.append((idx, info.filename, path.read_bytes(), dates[idx]))
+            else:
+                return members
+            errors.append(f"{Path(cmd[0]).name}: не все члены распакованы")
+    raise rarfile.Error("RAR не прочитан: " + "; ".join(errors)) from first_error
+
+
 def _children(data: bytes, fmt: str) -> Iterator[tuple[int, str, str, str, bytes, str]]:
     """Члены архива: (индекс, имя, имя как в архиве, кодировка имени, содержимое, дата)."""
     if fmt == "rar":
-        import rarfile  # нужен внешний unrar или bsdtar
-
-        with rarfile.RarFile(io.BytesIO(data)) as archive:
-            for idx, info in enumerate(archive.infolist()):
-                if info.is_dir():
-                    continue
-                dt = "%04d-%02d-%02dT%02d:%02d:%02d" % info.date_time if info.date_time else ""
-                yield idx, info.filename, info.filename, "rar", archive.read(info), dt
+        for idx, name, payload, dt in _rar_members(data):  # нужен внешний unrar или bsdtar
+            yield idx, name, name, "rar", payload, dt
         return
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         for idx, info in enumerate(archive.infolist()):
             if info.is_dir():
                 continue
             name, enc = decode_member_name(info)
-            yield idx, name, info.filename, enc, archive.read(info), "%04d-%02d-%02dT%02d:%02d:%02d" % info.date_time
+            try:
+                payload = archive.read(info)
+            except zipfile.BadZipFile as exc:
+                if "File name in directory" not in str(exc):
+                    raise
+                payload = _read_ignoring_local_name(data, info)
+            yield idx, name, info.filename, enc, payload, "%04d-%02d-%02dT%02d:%02d:%02d" % info.date_time
+
+
+def _read_ignoring_local_name(data: bytes, info: zipfile.ZipInfo) -> bytes:
+    """Член ZIP, у которого имя в локальном заголовке не совпадает с оглавлением.
+
+    ``Расходы.zip`` в пакете «На 1 марта 2015»: в оглавлении имя в CP866, в локальных
+    заголовках — мусор; ``zipfile`` такой член не читает. Данные берутся по смещению и
+    размерам из оглавления, целостность проверяется по CRC32."""
+    off = info.header_offset
+    if data[off:off + 4] != b"PK\x03\x04":
+        raise zipfile.BadZipFile(f"{info.filename}: нет локального заголовка")
+    name_len, extra_len = struct.unpack("<HH", data[off + 26:off + 30])
+    start = off + 30 + name_len + extra_len
+    raw = data[start:start + info.compress_size]
+    if info.compress_type == zipfile.ZIP_STORED:
+        out = raw
+    elif info.compress_type == zipfile.ZIP_DEFLATED:
+        out = zlib.decompress(raw, -15)
+    else:
+        raise zipfile.BadZipFile(f"{info.filename}: метод сжатия {info.compress_type} не поддерживается")
+    if zlib.crc32(out) != info.CRC:
+        raise zipfile.BadZipFile(f"{info.filename}: неверная CRC")
+    return out
 
 
 def _walk(data: bytes, file_id: str, parent: str, prefix_ids: str, prefix_path: str, depth: int,
-          container: str = "zip") -> Iterator[tuple[Member, bytes]]:
+          container: str = "zip", errors: list[str] | None = None) -> Iterator[tuple[Member, bytes]]:
     for idx, name, raw_name, enc, payload, dt in _children(data, container):
         if True:
             fmt = sniff_format(payload, name)
@@ -159,13 +263,20 @@ def _walk(data: bytes, file_id: str, parent: str, prefix_ids: str, prefix_path: 
             yield m, payload
             if fmt in ("zip", "rar"):
                 try:
-                    yield from _walk(payload, file_id, member_id, f"{prefix_ids}{idx}:", f"{member_path}/", depth + 1, fmt)
+                    yield from _walk(payload, file_id, member_id, f"{prefix_ids}{idx}:", f"{member_path}/", depth + 1,
+                                     fmt, errors)
                 except Exception as exc:  # noqa: BLE001 — битый вложенный архив не должен ронять обход
                     log.error("bad nested archive %s: %s", member_path, exc)
+                    if errors is not None:
+                        # содержимое архива не прочитано — вызывающий решает, считать ли пакет разобранным
+                        errors.append(f"{member_path}: {type(exc).__name__}: {exc}")
 
 
-def iter_members(file_row: dict) -> Iterator[tuple[Member, bytes]]:
-    """Все члены пакета (рекурсивно) с их содержимым."""
+def iter_members(file_row: dict, errors: list[str] | None = None) -> Iterator[tuple[Member, bytes]]:
+    """Все члены пакета (рекурсивно) с их содержимым.
+
+    ``errors`` — список, куда записываются вложенные архивы, которые не удалось прочитать
+    (например, RAR без внешнего ``unrar``): их содержимое в обход не попадает."""
     path = DATA_DIR / file_row["local_path"]
     data = path.read_bytes()
     fmt = sniff_format(data, path.name)
@@ -180,7 +291,7 @@ def iter_members(file_row: dict) -> Iterator[tuple[Member, bytes]]:
         ), data
         return
     # Часть пакетов — RAR с расширением .zip (KBSRF-na-01.02.2020.zip).
-    yield from _walk(data, file_row["file_id"], "", "", "", 0, fmt)
+    yield from _walk(data, file_row["file_id"], "", "", "", 0, fmt, errors)
 
 
 def read_files(path: Path = FILES_CSV) -> list[dict]:

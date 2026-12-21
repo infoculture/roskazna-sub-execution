@@ -96,6 +96,7 @@ _LEVEL_RULES: list[tuple[str, re.Pattern]] = [
 MEASURES: list[tuple[str, str, str]] = [
     ("approved", "Утвержденные бюджетные назначения", "Годовые назначения по закону (решению) о бюджете с изменениями"),
     ("executed", "Исполнено", "Кассовое исполнение нарастающим итогом с начала года"),
+    ("unexecuted", "Неисполненные назначения", "Утверждено минус исполнено (HTML-отчёты по приносящей доход деятельности 2008 г.)"),
     ("begin_balance", "На начало года", "Остаток (сумма) на начало отчётного года"),
     ("end_balance", "На конец отчетного периода", "Остаток (сумма) на конец отчётного периода"),
     ("inflow", "Поступления", "Поступления (таблица консолидируемых расчётов, ф. 0503317 разд. 4)"),
@@ -107,9 +108,12 @@ MEASURES: list[tuple[str, str, str]] = [
 ]
 
 _MEASURE_RULES: list[tuple[str, re.Pattern]] = [
+    # «Неисполненные назначения» — раньше «назначени» (утверждено) и «исполнен»
+    ("unexecuted", re.compile(r"неисполн", re.I)),
     ("approved", re.compile(r"утвержд|назначени|ассигнован", re.I)),
     ("executed", re.compile(r"исполнен|кассов", re.I)),
-    ("begin_balance", re.compile(r"на\s+начало", re.I)),
+    # «… на н.г.» — на начало года (HTML ф. 0503320 за 2005 г.)
+    ("begin_balance", re.compile(r"на\s+начало|на\s+н\.\s*г\.?(?!\w)", re.I)),
     ("end_balance", re.compile(r"на\s+конец", re.I)),
     ("inflow", re.compile(r"поступлени", re.I)),
     ("obligations", re.compile(r"обязательств", re.I)),
@@ -148,11 +152,22 @@ ACTIVITIES: list[tuple[str, str]] = [
 ]
 
 
+# Вид деятельности в скобках (HTML ф. 0503320, 0503321 за 2005 г.): «Бюджет субъекта РФ (внебюджет)»,
+# «… (бюджетная деятельность)», «… (внебюджетная деятельность)». Внебюджетная деятельность —
+# прежнее название приносящей доход деятельности.
+_PAREN_EXTRA_RE = re.compile(r"\(\s*внебюджет\w*(\s+деятельн\w*)?\s*\)", re.I)
+_PAREN_BUDGET_RE = re.compile(r"\(\s*бю?джетн\w*\s+деятельн\w*\s*\)", re.I)
+
+
 def classify_activity(header: str) -> str | None:
     parts = [_norm(p).casefold() for p in header.split(" / ") if p.strip()]
     if any(p.startswith("приносящ") for p in parts):
         return "income_generating"
     if any(re.match(r"^бю?джетн\w*(\s+деятельн\w*)?$", p) for p in parts):
+        return "budget"
+    if _PAREN_EXTRA_RE.search(header):
+        return "income_generating"
+    if _PAREN_BUDGET_RE.search(header):
         return "budget"
     if len(parts) > 1 and _TOTAL_RE.search(parts[-1]) and classify_level(header) != "total":
         return "total"
@@ -181,13 +196,44 @@ def classify_columns(columns) -> dict[int, tuple[str, str, str | None]]:
         if c.role == "value":
             by_block.setdefault(c.block, []).append(c)
     for cols in by_block.values():
-        measures = {c.col: classify_measure(c.header) for c in cols}
+        headers = {c.col: fix_header(c.header) for c in cols}
+        measures = {c.col: classify_measure(headers[c.col]) for c in cols}
         known = {m for m in measures.values() if m}
         default = known.pop() if len(known) == 1 else None
-        for c in cols:
-            level = classify_level(c.header)
+        # «(внебюджет)» — вид деятельности, а не «внебюджетный фонд»: для уровня бюджета не учитывается
+        levels = {c.col: classify_level(_PAREN_BUDGET_RE.sub("", _PAREN_EXTRA_RE.sub("", headers[c.col]))) for c in cols}
+        # Уровни, у которых есть графа «(внебюджет)»: их графы без пометки — бюджетная деятельность,
+        # графы остальных уровней (консолидированный бюджет) — итог по видам деятельности.
+        extra_levels = {levels[c.col] for c in cols if _PAREN_EXTRA_RE.search(headers[c.col])}
+        ordered = sorted(cols, key=lambda c: c.col)
+        for k, c in enumerate(ordered):
+            h = headers[c.col]
+            level = levels[c.col]
             m = measures[c.col]
+            if m is None and default is None and known and level != "none":
+                # Две группы граф («на н.г.» | «на конец периода»), а у первой графы группы показатель
+                # не назван: «Консолидированный бюджет … и бюджеты ТГВФ» (HTML ф. 0503320 за 2005 г.) —
+                # показатель ближайшей графы справа в блоке.
+                m = next((measures[x.col] for x in ordered[k + 1:] if measures[x.col]), None)
             if m is None:
                 m = default if (default and level != "none") else "amount"
-            out[c.col] = (m, level, classify_activity(c.header))
+            activity = classify_activity(h)
+            if activity is None and extra_levels and level != "none":
+                activity = "budget" if level in extra_levels else "total"
+            out[c.col] = (m, level, activity)
     return out
+
+
+# Опечатки в шапках источника, из-за которых графа получает чужой уровень бюджета.
+# Ф. 0503323 за 2012–2013 гг.: графы 8–10 (консолидированный бюджет субъекта, между графами
+# сумм, подлежащих исключению) подписаны «Бюджет субъекта Росссисйкой Федерации» — с опечаткой,
+# по которой их и отличаем от настоящих граф бюджета субъекта (12–13).
+HEADER_FIXES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"^Бюджет субъекта Росссисйкой Федерации", re.I), "Консолидированный бюджет субъекта Российской Федерации"),
+]
+
+
+def fix_header(header: str) -> str:
+    for rx, repl in HEADER_FIXES:
+        header = rx.sub(repl, header)
+    return header

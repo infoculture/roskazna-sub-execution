@@ -113,6 +113,11 @@ def _header_top(sheet: Sheet, graph_row: int, floor: int) -> int:
     """Верхняя строка шапки таблицы: самая верхняя (в пределах 12 строк над
     строкой номеров граф) строка с «Наименование показателя» или «Код строки»."""
     lo = max(floor + 1, graph_row - 12, 1)
+    above = sheet.rows[graph_row - 2] if graph_row >= 2 else []
+    if any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in above):
+        # Над строкой номеров граф — строка данных (продолжение таблицы на новой «странице»
+        # без текстовой шапки): шапки нет, строка остаётся последней строкой предыдущей таблицы.
+        return graph_row
     top = graph_row - 1
     for i in range(graph_row - 1, lo - 1, -1):
         texts = [norm_header(v) for v in sheet.rows[i - 1] if isinstance(v, str) and v.strip()]

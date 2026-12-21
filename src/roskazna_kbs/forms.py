@@ -34,7 +34,7 @@ FORM_RE = re.compile(r"(?<!\d)(0503317|0503320|0503321|0503323|0503387|0503324|0
 OKUD_LABEL_RE = re.compile(r"форма\s+по\s+окуд", re.I)
 DATE_WORDS_RE = re.compile(r"(?:^|на\s+)[«\"']?(\d{1,2})[»\"']?\s+([а-я]+)\s+(\d{4})\s*г", re.I)
 DATE_NUM_RE = re.compile(r"(?<!\d)(\d{2})\.(\d{2})\.(\d{4})(?!\d)")
-UNIT_RE = re.compile(r"единица\s+измерения\s*:?\s*(.+)", re.I)
+UNIT_RE = re.compile(r"единица\s+измерения\s*:?\s*(.*)", re.I)
 
 # Раздел формы по имени листа или по заголовку раздела в листе.
 SECTION_RULES: list[tuple[str, re.Pattern]] = [
@@ -205,9 +205,12 @@ def parse_header(sheet: Sheet, upto: int = 14) -> ReportHeader:
         elif tl.startswith("по океи"):
             h.okei = _code_value(_code_right_of_label(sheet, i, j))
         elif tl.startswith("периодичность"):
-            h.periodicity = as_text(t.split(":", 1)[1]) if ":" in t else as_text(_right_value(sheet, i, j))
-        elif m := UNIT_RE.search(t):
-            h.unit_raw = as_text(m.group(1)) or as_text(_right_value(sheet, i, j))
+            # «Периодичность: месячная\nЕдиница измерения: руб.» — единица может быть в той же ячейке
+            period = re.split(r"единица\s+измерения", t, maxsplit=1, flags=re.I)[0]
+            h.periodicity = as_text(period.split(":", 1)[1]) if ":" in period else as_text(_right_value(sheet, i, j))
+        if h.unit_raw is None and (m := UNIT_RE.search(t)):
+            # «Единица измерения: руб.» или подпись в одной ячейке, единица — в соседней
+            h.unit_raw = as_text(m.group(1).strip(" :")) or as_text(_right_value(sheet, i, j))
     if h.okpo and h.okpo.isdigit():
         h.okpo = h.okpo.zfill(8)
     if h.oktmo and h.oktmo.isdigit() and len(h.oktmo) < 8:
@@ -312,6 +315,12 @@ def _code_fields(section: str, codes: list[tuple[str, int, object]]) -> dict:
     return out
 
 
+# Подписи под таблицей формы — конец таблицы (в строке «Исполнитель» бывает номер телефона).
+_SIGNATURE_RE = re.compile(r"^\s*(руководитель|исполнитель|главный\s+бухгалтер)\b", re.I)
+# Наименование — только подпись «в том числе:» / «из них:».
+_LABEL_ONLY_RE = re.compile(r"^\s*(в\s+том\s+числе|из\s+них)\s*:?\s*$", re.I)
+
+
 def parse_table(sheet: Sheet, layout: Layout, first_row: int, last_row: int, section: str,
                 report: ParsedReport, line_seq: list[int], multiplier: int) -> None:
     classes = classify_columns(layout.columns)
@@ -321,6 +330,7 @@ def parse_table(sheet: Sheet, layout: Layout, first_row: int, last_row: int, sec
     values = [c for c in layout.columns if c.role == "value"]
     group_name = None
     pending_label: dict | None = None
+    orphan_label: dict | None = None  # строка «в том числе:» со значениями, но без кода
     last_label: str | None = None
     # Код строки в объединённой по вертикали ячейке (макеты 2020–2021 гг.):
     # значение есть только в первой строке диапазона.
@@ -358,6 +368,18 @@ def parse_table(sheet: Sheet, layout: Layout, first_row: int, last_row: int, sec
                 continue
             vals.append((c, d))
         has_code = any(_CODE_LIKE.match(as_code(raw) or "") for _, _, raw in code_cells)
+        if line_code is None and not has_code and name and _SIGNATURE_RE.match(name):
+            # Подписи под таблицей («Руководитель», «Исполнитель … телефон 220 94 37»): таблица кончилась.
+            break
+        if (orphan_label is not None and report.lines and report.lines[-1] is orphan_label
+                and line_code and not vals and not has_code and section != "settlements"):
+            # Суммы напечатаны в строке «в том числе:», а код строки и наименование — строкой ниже
+            # (источники 2016–2018 гг.: «в том числе:» | «источники внутреннего финансирования» 520).
+            orphan_label["name"] = f"{orphan_label['name']} {name}" if name else orphan_label["name"]
+            orphan_label["line_code"] = line_code
+            orphan_label = pending_label = None
+            continue
+        orphan_label = None
         if line_code is None and not vals and not has_code:
             # Подпись без кода и значений: «в том числе:», продолжение наименования,
             # подписи руководителя. Продолжение наименования приклеиваем к строке
@@ -389,6 +411,8 @@ def parse_table(sheet: Sheet, layout: Layout, first_row: int, last_row: int, sec
                 group_name = name
             line["group_name"] = group_name
         pending_label = line if name and re.search(r"(из них|в том числе)\s*:?\s*$", name, re.I) else None
+        if vals and line_code is None and not has_code and name and _LABEL_ONLY_RE.match(name):
+            orphan_label = line
         report.lines.append(line)
         for c, d in vals:
             measure, level, activity = classes[c.col]
@@ -400,6 +424,67 @@ def parse_table(sheet: Sheet, layout: Layout, first_row: int, last_row: int, sec
                 "activity": activity,
                 "value": (d * multiplier).quantize(Decimal("0.01")) if multiplier != 1 else d.quantize(Decimal("0.01")),
             })
+
+
+def _duplicate_headers(layout: Layout) -> set[tuple[int, str]]:
+    """(блок, заголовок) граф-значений, чей текст повторяется в блоке."""
+    seen: dict[tuple[int, str], int] = {}
+    for c in layout.columns:
+        if c.role == "value" and c.header:
+            seen[(c.block, c.header)] = seen.get((c.block, c.header), 0) + 1
+    return {k for k, n in seen.items() if n > 1}
+
+
+def _fix_duplicate_headers(layout: Layout, earlier: list[Layout]) -> bool:
+    """Опечатка в шапке одной «страницы» листа: две графы блока с одинаковым заголовком.
+
+    Баланс ф. 0503320 за 2014–2016 гг.: на второй странице графа 10 подписана
+    «бюджеты городских округов», как и графа 9, а на остальных страницах — «бюджеты
+    муниципальных районов». Заголовок такой графы берётся из той же колонки и графы
+    более ранней таблицы листа, где он не повторяется.
+    """
+    dups = _duplicate_headers(layout)
+    if not dups:
+        return False
+    fixed = False
+    for i, c in enumerate(layout.columns):
+        if c.role != "value" or (c.block, c.header) not in dups:
+            continue
+        for prev in reversed(earlier):
+            prev_dups = _duplicate_headers(prev)
+            p = next((x for x in prev.columns if x.role == "value" and x.col == c.col and x.graph == c.graph
+                      and x.code_part == c.code_part), None)
+            if p is not None and p.header and p.header != c.header and (p.block, p.header) not in prev_dups:
+                layout.columns[i] = Column(col=c.col, graph=c.graph, block=c.block, role=c.role,
+                                           header=p.header, code_part=c.code_part)
+                fixed = True
+                break
+    return fixed
+
+
+# Ф. 0503317 с 07.2016 по 01.2022: код строки напечатан только в итоговых строках
+# («Доходы бюджета — всего» 010, «Расходы бюджета — всего» 200, 450, 500, 520, 620, 700 …),
+# в строках детализации графа «Код строки» пуста. Код наследуется от ближайшей строки выше
+# в том же разделе — так он заполнен в макетах остальных лет.
+_FILL_LINE_CODE_SECTIONS = {"income", "expense", "sources"}
+
+
+def fill_line_codes(report: ParsedReport) -> None:
+    if report.header.form_code != "0503317":
+        return
+    last: dict[str, str] = {}
+    filled = False
+    for ln in report.lines:
+        sec = ln["section"]
+        if sec not in _FILL_LINE_CODE_SECTIONS:
+            continue
+        if ln.get("line_code"):
+            last[sec] = ln["line_code"]
+        elif sec in last:
+            ln["line_code"] = last[sec]
+            filled = True
+    if filled:
+        report.flags.add("line_code_filled")
 
 
 def parse_workbook(wb: Workbook) -> ParsedReport:
@@ -439,6 +524,7 @@ def parse_workbook(wb: Workbook) -> ParsedReport:
             continue
         floor = 0
         prev_layout: Layout | None = None
+        sheet_layouts: list[Layout] = []
         for k, gr in enumerate(graph_rows):
             layout = legacy.detect_legacy_layout(sheet, gr) if legacy_mode else detect_layout(sheet, gr, floor)
             if prev_layout is not None and not any(c.header for c in layout.columns) and \
@@ -455,6 +541,9 @@ def parse_workbook(wb: Workbook) -> ParsedReport:
                     if not c.header and p is not None and p.header:
                         layout.columns[i] = Column(col=c.col, graph=c.graph, block=c.block, role=p.role,
                                                    header=p.header, code_part=c.code_part)
+            if _fix_duplicate_headers(layout, sheet_layouts):
+                report.flags.add("header_fixed_from_page")
+            sheet_layouts.append(layout)
             prev_layout = layout
             nxt = graph_rows[k + 1] if k + 1 < len(graph_rows) else None
             if nxt is not None:
@@ -469,6 +558,7 @@ def parse_workbook(wb: Workbook) -> ParsedReport:
             })
             parse_table(sheet, layout, gr + 1, last, section, report, line_seq, header.unit_multiplier)
             floor = gr
+    fill_line_codes(report)
     if header.form_code is None:
         report.flags.add("no_form_code")
     if header.report_date is None:

@@ -36,7 +36,8 @@ MEMBER_PATTERNS = [
     # 0503317_01_01072012_M.XLS — месячные пакеты 2012–2019 гг.
     re.compile(r"^0503\d{3}_(?P<code>\d{2,3})_\d{8}", re.I),
     re.compile(r"^(?P<code>\d{3})_"),
-    re.compile(r"_FO_(?P<code>\d{2,3})(?:\D|$)", re.I),
+    # 0503317-3_FO_9500-184066.XLS — свод по РФ на 01.02.2016: «9500» = 95
+    re.compile(r"_FO_(?P<code>\d{2,3}|\d{2}00)(?:\D|$)", re.I),
     # 002001.xls — отчёт 2000–2004 гг.: 3 знака типа отчёта + 3 знака кода территории
     re.compile(r"^\d{3}(?P<code>\d{3})\.xlsx?$", re.I),
     # 0503323_010114.xls, 0503317_01012014.xls — сводный отчёт без слова «свод» (до 2013 г.)
@@ -57,7 +58,10 @@ def territory_from_member_name(name: str) -> str | None:
             continue
         if m.groupdict().get("svod"):
             return SUMMARY_CODE
-        code = str(int(m.group("code"))).zfill(2)
+        raw = m.group("code")
+        if len(raw) == 4 and raw.endswith("00"):
+            raw = raw[:2]
+        code = str(int(raw)).zfill(2)
         # 00_01.03.2020_0503317.XLS, Mes_428m_00.html — тот же сводный отчёт по РФ, что и 95
         return SUMMARY_CODE if code == "00" else code
     return None

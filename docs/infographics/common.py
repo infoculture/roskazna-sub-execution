@@ -23,6 +23,12 @@ D_YEAR, D_CUR, D_PREV = f"{YEAR + 1}-01-01", CUR.isoformat(), PREV.isoformat()
 
 ANNUAL = {int(y): dict(inc=v[0], exp=v[1], exp_a=v[2]) for y, v in D["annual"].items()}
 REGIONS: dict = D["regions"]
+# баланс с 2000 г.: {год: [доходы, доходы − расходы]}, млрд руб.; регионы — в нынешних границах
+BALANCE = {int(y): v for y, v in D["balance"].items()}
+BALANCE_REGIONS = {c: dict(okrug=r["okrug"], years={int(y): v for y, v in r["years"].items()})
+                   for c, r in D["balance_regions"].items()}
+# код региона → (лет с дефицитом, лет в отчётности)
+DEFICIT_YEARS = {c: (sum(1 for v in r["years"].values() if v[1] < 0), len(r["years"])) for c, r in BALANCE_REGIONS.items()}
 
 MONTHS = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
 MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
@@ -34,6 +40,15 @@ def month_rec(year: int, m: int) -> dict | None:
     d = datetime.date(year + (1 if m == 12 else 0), m % 12 + 1, 1).isoformat()
     v = D["monthly"].get(d)
     return dict(exp=v[0], exp_a=v[1]) if v else None
+
+
+def ytd(codes=None) -> dict | None:
+    """Итоги с начала текущего года (cur) и за те же месяцы годом ранее (prev), сумма по территориям."""
+    rows = [v for c, v in D["regions_ytd"].items() if codes is None or c in codes]
+    if not (HAS_CUR and rows):
+        return None
+    tot = [sum(v[i] for v in rows) for i in range(4)]
+    return dict(cur=dict(inc=tot[0], exp=tot[1]), prev=dict(inc=tot[2], exp=tot[3]))
 
 
 def plural(n: int, one: str, few: str, many: str) -> str:
@@ -272,17 +287,21 @@ SOURCE = ("Источник: Федеральное казначейство, о
           "без территориальных фондов ОМС.")
 
 
-def poster(th: dict, kicker: str, h1_lines: list[str], deck: str, body: str, footer_extra: str = "") -> str:
+def poster(th: dict, kicker: str, h1_lines: list[str], deck: str, body: str, footer_extra: str = "",
+           now: str = "", height: int = H) -> str:
     bg, ink, ink2, grid = th["bg"], th["ink"], th["ink2"], th["grid"]
     h1 = "<br>".join(esc(l) for l in h1_lines)
     src = SOURCE + (" " + footer_extra if footer_extra else "")
-    return f'''<div style="width: {W}px; height: {H}px; box-sizing: border-box; position: relative; overflow: hidden; background: {bg}; color: {ink}; font-family: {FONT}; padding: 64px {M}px 0 {M}px">
+    # строка о текущем годе под подзаголовком
+    now_p = (f'\n<p style="margin: 8px 0 0 0; font-size: 20px; line-height: 1.4; font-weight: 600">{esc(now)}</p>'
+             if now else "")
+    return f'''<div style="width: {W}px; height: {height}px; box-sizing: border-box; position: relative; overflow: hidden; background: {bg}; color: {ink}; font-family: {FONT}; padding: 64px {M}px 0 {M}px">
 <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 24px; font-size: 15px; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; color: {ink2}">
 <div>Бюджеты регионов России</div>
 <div>{esc(kicker)}</div>
 </div>
 <h1 style="margin: 26px 0 0 0; font-size: 72px; line-height: 1.03; font-weight: 800; letter-spacing: -0.022em">{h1}</h1>
-<p style="margin: 22px 0 0 0; font-size: 22px; line-height: 1.4; color: {ink2}; max-width: 1080px">{esc(deck)}</p>
+<p style="margin: 22px 0 0 0; font-size: 22px; line-height: 1.4; color: {ink2}; max-width: 1080px">{esc(deck)}</p>{now_p}
 {body}
 <div style="position: absolute; left: {M}px; right: {M}px; bottom: 44px; border-top: 1px solid {grid}; padding-top: 16px; font-size: 14px; line-height: 1.45; color: {ink2}">{esc(src)}</div>
 </div>'''
@@ -305,7 +324,7 @@ def html_page(title: str, inner: str) -> str:
 '''
 
 
-def canvas_page(title: str, inner: str) -> str:
+def canvas_page(title: str, inner: str, height: int = H) -> str:
     """Артборд для холста Claude Design (.dc.html): та же вёрстка в обёртке компонента."""
     return f'''<!doctype html>
 <html lang="ru">
@@ -324,7 +343,7 @@ body{{margin:0}}
 </helmet>
 {inner}
 </x-dc>
-<script type="text/x-dc" data-dc-script data-props='{{"$preview":{{"width":{W},"height":{H}}}}}'>
+<script type="text/x-dc" data-dc-script data-props='{{"$preview":{{"width":{W},"height":{height}}}}}'>
 class Component extends DCLogic {{
 renderVals() {{
 return {{}};

@@ -5,8 +5,8 @@
     python docs/infographics/build.py --html out/    # сохранить и самостоятельные HTML-страницы
     python docs/infographics/build.py --no-png       # только проверить, что постеры собираются
 
-Четыре постера 1440×1800: поток доходов и расходов, плиточная карта регионов, ритм года,
-план и факт. Вёрстка — HTML с SVG, собирается без сторонних библиотек; PNG снимает локальный
+Шесть постеров шириной 1440: поток доходов и расходов, плиточная карта регионов, ритм года,
+план и факт, динамика дефицита в целом и по каждому региону (высота 1800, у последнего больше). Вёрстка — HTML с SVG, собирается без сторонних библиотек; PNG снимает локальный
 браузер на Chromium (Chrome, Edge) в режиме без окна. Шрифт Golos Text берётся с Google Fonts,
 поэтому для PNG нужен интернет: без него браузер подставит системный шрифт.
 """
@@ -27,7 +27,8 @@ ROOT = HERE.parents[1]
 
 # имя файла в репозитории, имя артборда на холсте Claude Design, модуль постера
 POSTERS = [("1-flow", "Main", "flow"), ("2-regions", "Map", "regions"),
-           ("3-rhythm", "Rhythm", "rhythm"), ("4-plan-fact", "PlanFact", "planfact")]
+           ("3-rhythm", "Rhythm", "rhythm"), ("4-plan-fact", "PlanFact", "planfact"),
+           ("5-deficit", "Deficit", "deficit"), ("6-deficit-regions", "DeficitRegions", "deficit_regions")]
 
 
 def find_browser(explicit: str | None) -> str:
@@ -93,23 +94,23 @@ def main() -> None:
         mod = importlib.import_module(module)
         inner = mod.build()
         assert "{{" not in inner, f"{module}: «{{{{» в разметке сломает артборд холста"
-        pages.append((name, artboard, mod.TITLE, inner))
+        pages.append((name, artboard, mod.TITLE, inner, getattr(mod, "HEIGHT", common.H)))
 
     browser = None if args.no_png else find_browser(args.browser)
     with tempfile.TemporaryDirectory(prefix="infographics-") as tmp:
         html_dir = args.html or Path(tmp)
         html_dir.mkdir(parents=True, exist_ok=True)
         args.out.mkdir(parents=True, exist_ok=True)
-        for name, artboard, title, inner in pages:
+        for name, artboard, title, inner, height in pages:
             page = (html_dir / f"{name}.html").resolve()
             page.write_text(common.html_page(title, inner), encoding="utf-8", newline="\n")
             if args.canvas:
                 args.canvas.mkdir(parents=True, exist_ok=True)
-                (args.canvas / f"{artboard}.dc.html").write_text(common.canvas_page(title, inner), encoding="utf-8",
+                (args.canvas / f"{artboard}.dc.html").write_text(common.canvas_page(title, inner, height), encoding="utf-8",
                                                                  newline="\n")
             if browser:
                 png = (args.out / f"{name}.png").resolve()
-                screenshot(browser, page, png, common.W, common.H, args.scale)
+                screenshot(browser, page, png, common.W, height, args.scale)
                 print(f"{png.name}: {png.stat().st_size // 1024} КБ")
             else:
                 print(f"{name}: собран ({len(inner) // 1024} КБ разметки)")

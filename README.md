@@ -89,7 +89,7 @@ for f in release/raw-*.tar; do tar -xf "$f" -C data; done            # → data/
 | [docs/coverage.md](docs/coverage.md) | генерируемый отчёт: объём, покрытие по годам, сверки итогов |
 | [docs/queries.md](docs/queries.md) | примеры SQL-запросов |
 | [docs/examples.ipynb](docs/examples.ipynb) | тетрадка Jupyter: запросы, сравнения, графики |
-| [docs/infographics/](docs/infographics/README.md) | инфографика: четыре постера об исполнении бюджетов регионов и скрипт, который их собирает |
+| [docs/infographics/](docs/infographics/README.md) | инфографика: шесть постеров об исполнении бюджетов регионов и скрипт, который их собирает |
 | [docs/maintenance.md](docs/maintenance.md) | обновление данных, устройство кода, новые макеты |
 
 ## Структура репозитория

@@ -44,6 +44,7 @@ WITH t AS (
 )
 SELECT r.report_date, r.period_year, r.period_months, r.territory_code,
        max(value) FILTER (WHERE kind = 'income'  AND measure = 'executed') / 1e9 AS inc,
+       max(value) FILTER (WHERE kind = 'income'  AND measure = 'approved') / 1e9 AS inc_a,
        max(value) FILTER (WHERE kind = 'expense' AND measure = 'executed') / 1e9 AS exp,
        max(value) FILTER (WHERE kind = 'expense' AND measure = 'approved') / 1e9 AS exp_a
 FROM v_report r
@@ -52,6 +53,34 @@ WHERE r.form_code = '0503317' AND r.is_preferred AND coalesce(r.activity, '') <>
   AND kind IS NOT NULL
 GROUP BY ALL
 """
+
+# Годовые итоги 2000–2004 гг., ф. 0524100. Баланс — печатная строка «ПРОФИЦИТ … или ДЕФИЦИТ …»
+# (в HTML за 2000 г. — «ПРЕВЫШЕНИЕ ДОХОДОВ НАД РАСХОДАМИ (ДЕФИЦИТ)»). Доходы восстановлены как
+# расходы + баланс: строки итога доходов в годовых книгах 2001–2002 гг. нет. Берётся пара
+# «ИТОГО РАСХОДОВ» (в 2000 г. — «ВСЕГО РАСХОДОВ»), без целевых бюджетных фондов и оборотов.
+LEGACY_SQL = f"""
+CREATE OR REPLACE TEMP TABLE leg AS
+WITH t AS (
+    SELECT r.period_year, r.territory_code,
+           coalesce(max(v.value) FILTER (WHERE l.name ILIKE 'итого расходов'),
+                    max(v.value) FILTER (WHERE l.name ILIKE 'всего расходов')) / 1e9 AS exp,
+           coalesce(any_value(v.value) FILTER (WHERE l.name ILIKE 'профицит бюджета%'
+                                               OR l.name ILIKE 'превышение доходов над расходами%'), 0) / 1e9 AS bal
+    FROM v_report r
+    JOIN v_line l USING (report_id)
+    JOIN value v USING (line_id)
+    WHERE r.form_code = '0524100' AND r.publication_type = 'annual' AND r.is_preferred AND r.period_months = 12
+      AND l.section <> 'expense_detail' AND v.measure = 'executed' AND v.budget_level = '{LEVEL}'
+    GROUP BY 1, 2
+)
+SELECT period_year, territory_code, exp + bal AS inc, exp FROM t WHERE exp IS NOT NULL
+"""
+
+# Объединённые субъекты — в нынешних границах: код и последний год отчётов → код преемника
+# (docs/territories.md). Коды 70, 81, 82, 83 позже отданы другим территориям, поэтому год важен.
+MERGED = {"82": (2006, "56"), "83": (2007, "38"), "85": (2006, "19"), "89": (2006, "19"), "86": (2007, "34"),
+          "70": (2008, "91"), "81": (2008, "91")}
+NOT_SUBJECTS = ("81", "96")  # ФТ «Сириус» (с 2021 г.) и г. Байконур: в общих итогах есть, в ряду регионов — нет
 
 INCOME_CODES = """(kbk_code LIKE '1__00000000000000' OR kbk_code LIKE '2__00000000000000'
     OR kbk_code IN ('10101000000000110', '10102000010000110', '20210000000000150',
@@ -118,6 +147,55 @@ def extract(db: Path = DEFAULT_DB) -> dict:
             WHERE t.report_date = DATE '{d_year}' AND t.territory_code <> '95'
             ORDER BY 1""").fetchall()
     }
+
+    # Регионы с начала текущего года и за те же месяцы годом ранее: [доходы, расходы, доходы год назад,
+    # расходы год назад]; пусто, если последний срез и есть конец полного года
+    out["regions_ytd"] = {} if cur == d_year else {
+        code: [r3(v) for v in vals]
+        for code, *vals in con.sql(f"""
+            SELECT c.territory_code, c.inc, c.exp, p.inc, p.exp
+            FROM tot c JOIN tot p USING (territory_code)
+            WHERE c.report_date = DATE '{cur}' AND p.report_date = DATE '{d_prev}' AND c.territory_code <> '95'
+            ORDER BY 1""").fetchall()
+    }
+
+    # Баланс по годам с 2000 г.: [доходы, доходы − расходы]. Итог — сумма всех отчётов; регионы — в нынешних границах
+    con.sql(LEGACY_SQL)
+    years = con.sql("""
+        SELECT period_year, territory_code, inc, exp FROM leg WHERE territory_code <> '95'
+        UNION ALL
+        SELECT period_year, territory_code, inc, exp FROM tot WHERE territory_code <> '95' AND period_months = 12
+        ORDER BY 1, 2""").fetchall()
+    total: dict = {}
+    series: dict = {}
+    for y, code, i, e in years:
+        i, e = float(i), float(e)
+        t = total.setdefault(y, [0.0, 0.0])
+        t[0], t[1] = t[0] + i, t[1] + i - e
+        if code in MERGED and y <= MERGED[code][0]:
+            code = MERGED[code][1]
+        elif code in NOT_SUBJECTS:
+            continue
+        s = series.setdefault(code, {}).setdefault(y, [0.0, 0.0])
+        s[0], s[1] = s[0] + i, s[1] + i - e
+    out["balance"] = {str(y): [r3(v) for v in t] for y, t in total.items()}
+    okrug = dict(con.sql("SELECT territory_code, okrug_name FROM territory").fetchall())
+    out["balance_regions"] = {
+        code: {"okrug": okrug[code], "years": {str(y): [r3(v) for v in s] for y, s in series[code].items()}}
+        for code in sorted(series)
+    }
+
+    # Баланс нарастающим итогом внутри года: по годам — баланс на конец каждого месяца; base — доходы за год,
+    # для текущего года — годовой план доходов
+    within: dict = {}
+    for y, m, b, i, a in con.sql(f"""
+            SELECT period_year, period_months, sum(inc - exp), sum(inc), sum(inc_a) FROM tot
+            WHERE territory_code <> '95' AND report_date >= DATE '{first_month}'
+            GROUP BY 1, 2 ORDER BY 1, 2""").fetchall():
+        w = within.setdefault(str(y), {"base": None, "months": []})
+        w["months"].append(r3(b))
+        w["base"] = r3(i if m == 12 else a)
+    out["balance_within"] = within
 
     # Свод: доходы по видам за последний полный год
     out["income"] = {

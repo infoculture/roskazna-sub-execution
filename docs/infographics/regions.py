@@ -107,7 +107,7 @@ def build() -> str:
                         [(short_name(r["code"]), -r["pct"]) for r in deep], lambda v: MINUS + num(v, 1), -deep[0]["pct"]))
         out.append(rank(960, 368, "Самые крупные дефициты", "млрд ₽",
                         [(short_name(r["code"]), -r["bal"]) for r in big], lambda v: MINUS + num(v, 0), -big[0]["bal"]))
-    map_svg = svg(392, 680, "".join(out),
+    map_svg = svg(420, 680, "".join(out),
                   f"Плиточная карта: баланс консолидированных бюджетов субъектов РФ за {YEAR} год, % к доходам")
 
     # ---- диаграмма рассеяния: зависимость от трансфертов и баланс
@@ -145,14 +145,24 @@ def build() -> str:
     for code, (dx, dy, anchor) in SCATTER_LABELS.items():
         r = by_code[code]
         s.append(T(X(r["tr"]) + dx, Y(r["pct"]) + dy, short_name(code), 13.5, 500, ink, anchor))
-    sc_svg = svg(1128, 500, "".join(s),
+    sc_svg = svg(1150, 500, "".join(s),
                  f"Диаграмма рассеяния: доля трансфертов в доходах и баланс бюджета по регионам, {YEAR} год")
 
     n = len(rows)
     verb = "закончил" if plural(n_def, "1", "2", "5") == "1" else "закончили"
     deck = (f"Баланс консолидированного бюджета каждого субъекта РФ: профицит или дефицит в процентах к доходам. "
             f"Суммарный дефицит — {money(sum_def)} ₽, профицит остальных регионов — {money(sum_sur)} ₽.")
+    ytd_rows = {c: D["regions_ytd"][c] for c in GRID if c in D["regions_ytd"]} if HAS_CUR else {}
+    now = ""
+    if ytd_rows:  # с начала текущего года против тех же месяцев прошлого
+        gaps = [v[1] - v[0] for v in ytd_rows.values() if v[1] > v[0]]
+        gaps_prev = [v[3] - v[2] for v in ytd_rows.values() if v[3] > v[2]]
+        n_cur = len(gaps)
+        n_prev = len(gaps_prev)
+        now = (f"За {months_ru(CUR_MONTHS)} {CUR_YEAR} года в минусе {n_cur} "
+               f"{plural(n_cur, 'регион', 'региона', 'регионов')}, суммарно на {money(sum(gaps))} ₽; годом ранее — "
+               f"{n_prev} {plural(n_prev, 'регион', 'региона', 'регионов')} на {money(sum(gaps_prev))} ₽.")
     return poster(th, f"Регионы · {YEAR} год",
                   [f"{n_def} {plural(n_def, 'регион', 'региона', 'регионов')} из {n} {verb}", f"{YEAR} год с дефицитом"],
                   deck, map_svg + sc_svg,
-                  "Состав территорий — по отчётности Казначейства; не показаны г. Байконур и федеральная территория «Сириус».")
+                  "Состав территорий — по отчётности Казначейства; не показаны г. Байконур и федеральная территория «Сириус».", now)

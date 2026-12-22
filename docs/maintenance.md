@@ -17,8 +17,10 @@ uv pip install -e ".[notebook]"                # тетрадка: pandas, matpl
   без `unrar`/7-Zip не читаются «шахматки» пакетов «На 1 августа 2013» и «На 1 декабря 2013».
   Если `rarfile` не может прочитать член архива, архив целиком распаковывается во временный
   каталог первой подходящей программой (в Windows `tar.exe` не находит члены по CP866-имени).
-* Доступ к порталу — только с российских IP: `ROSKAZNA_PROXY=socks5h://127.0.0.1:1081`
-  (SSH-туннель `ssh -fN -D 1081 <сервер в РФ>`), см. [sources.md](sources.md#доступ).
+* Доступ к порталу: сначала попробуйте напрямую — 21.12.2026 портал отвечал и зарубежному
+  адресу. Если приходит `403 Forbidden`, нужен выход через российский IP:
+  `ROSKAZNA_PROXY=socks5h://127.0.0.1:1081` (SSH-туннель `ssh -fN -D 1081 <сервер в РФ>`),
+  см. [sources.md](sources.md#доступ).
 * Данные можно держать вне репозитория: `ROSKAZNA_KBS_DATA=/путь/к/data`.
 
 ## Обновление (новый месячный срез)
@@ -26,7 +28,7 @@ uv pip install -e ".[notebook]"                # тетрадка: pandas, matpl
 Шаги идемпотентны: повторный запуск докачивает и разбирает только новое.
 
 ```bash
-export ROSKAZNA_PROXY=socks5h://127.0.0.1:1081   # туннель через сервер в РФ
+export ROSKAZNA_PROXY=socks5h://127.0.0.1:1081   # только если портал отвечает 403: туннель через сервер в РФ
 python -m roskazna_kbs catalog                    # 1. каталог → data/catalog/catalog.csv (≈ 80 запросов)
 python -m roskazna_kbs download                   # 2. только новые пакеты → data/raw/zip, data/catalog/files.csv
 python -m roskazna_kbs inventory                  # 3. реестр файлов в пакетах → data/catalog/members.csv

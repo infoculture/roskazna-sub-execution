@@ -33,7 +33,7 @@
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-export ROSKAZNA_PROXY=socks5h://127.0.0.1:1081   # портал отвечает только российским IP
+export ROSKAZNA_PROXY=socks5h://127.0.0.1:1081   # только если портал отвечает 403 (см. «Доступ к порталу»)
 python -m roskazna_kbs all                        # каталог → загрузка → разбор → БД → Parquet
 duckdb data/db/roskazna_kbs.duckdb -c "
 SELECT period_year, round(income_executed / 1e12, 2) AS income_trn, round(expense_executed / 1e12, 2) AS expense_trn
